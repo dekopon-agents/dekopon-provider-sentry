@@ -8,6 +8,9 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::Value;
 
+// Reserve the broker's header allowance within its default 4 MiB response limit.
+const MAX_BODY_BYTES: usize = (4096 - 64) * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Correct these Sentry settings: {0}.")]
@@ -38,7 +41,9 @@ pub enum Error {
     Status(u16),
     #[error("The Sentry request timed out. Try again later.")]
     Timeout,
-    #[error("The Sentry response was too large. Reduce --limit or open the issue in Sentry.")]
+    #[error(
+        "The Sentry response was too large. Use a smaller --limit for lists or check Sentry directly."
+    )]
     Large,
     #[error("Sentry returned invalid JSON. Check the API host.")]
     Json(#[source] serde_json::Error),
@@ -161,22 +166,13 @@ impl<'a> Config<'a> {
         );
         let response = http.send(Request::new(method::GET, uri)?)?;
         match response.status {
-            200 if response.body.len() > 63 * 1024 => Err(Error::Large),
+            200 if response.body.len() > MAX_BODY_BYTES => Err(Error::Large),
             200 => Ok(response),
             401 => Err(Error::Login),
             403 => Err(Error::Forbidden),
             404 => Err(Error::Missing),
             408 => Err(Error::Timeout),
-            429 => {
-                let wait = headers(&response.headers, "retry-after")
-                    .map(|line| line.trim().to_owned())
-                    .find(|s| s.len() <= 10 && number(s))
-                    .map_or_else(
-                        || "for the rate limit to reset".into(),
-                        |s| format!("{s} seconds"),
-                    );
-                Err(Error::RateLimited(wait))
-            }
+            429 => Err(Error::RateLimited(rate_limit_wait(&response.headers))),
             status @ 500..=599 => Err(Error::Server(status)),
             status => Err(Error::Status(status)),
         }
@@ -268,6 +264,30 @@ fn headers<'a>(
         .iter()
         .filter(move |h| h.name.eq_ignore_ascii_case(name))
         .map(|h| String::from_utf8_lossy(&h.value))
+}
+
+fn rate_limit_wait(fields: &[Header]) -> String {
+    let seconds = |name| {
+        headers(fields, name)
+            .map(|line| line.trim().to_owned())
+            .find(|s| s.len() <= 10 && number(s))
+    };
+    if let Some(delay) = seconds("retry-after") {
+        return format!("{delay} seconds");
+    }
+    if let Some(reset) = seconds("x-sentry-rate-limit-reset")
+        && let Ok(timestamp) = reset.parse()
+        && let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(timestamp)
+    {
+        return format!(
+            "until {} {:02}:{:02}:{:02} UTC",
+            utc.date(),
+            utc.hour(),
+            utc.minute(),
+            utc.second()
+        );
+    }
+    "for the rate limit to reset".into()
 }
 
 fn decode<T: serde::de::DeserializeOwned>(response: &Response) -> Result<T, Error> {

@@ -207,7 +207,7 @@ fn links_short_ids_and_numbers_open_the_same_issue() {
     assert!(expected.contains(
         "Status unresolved | environment production\nRelease a1b2c3d\napp/models/cart.rb:42 total\n"
     ));
-    assert!(expected.contains("APP-1A NoMethodError at Shop::Cart#total | 86 events, 21 people | first 2026-03-01T04:05:06Z last 2026-03-02T03:04:05.001Z"));
+    assert!(expected.contains("Issue totals | APP-1A NoMethodError at Shop::Cart#total | 86 events, 21 people | first 2026-03-01T04:05:06Z last 2026-03-02T03:04:05.001Z"));
     assert!(expected.contains(LINK));
 }
 
@@ -534,6 +534,55 @@ fn newest_project_frames_or_five_fallback_frames_fit_the_budget() {
 }
 
 #[test]
+fn long_locations_fit_without_losing_the_newest_frame_or_issue_links() {
+    let mut item = issue();
+    item["culprit"] = json!(format!("Shop::{}Cart#total", "Checkout::".repeat(16)));
+    let ten = list(json!(vec![item.clone(); 10]));
+    assert!(ten.len() < 3000);
+    assert_eq!(ten.matches(LINK).count(), 10);
+    assert_eq!(ten.matches("Cart#total").count(), 10);
+    let frames: Vec<_> = (1..=58)
+        .map(|line| {
+            json!({
+                "filename":"app/services/checkout/payments/authorize_payment_service.rb",
+                "function":"authorize_payment_method", "lineNo":line, "inApp":true
+            })
+        })
+        .collect();
+    let output = detail(item, event(json!(frames)));
+    assert!(output.len() < 1500);
+    assert!(output.contains(
+        "app/services/checkout/payments/authorize_payment_service.rb:58 authorize_payment_method"
+    ));
+    assert!(output.contains(LINK));
+}
+
+#[test]
+fn recognized_stack_labels_survive_a_hidden_file() {
+    let labels = [
+        "block in total",
+        "rescue in total",
+        "<main>",
+        "<listcomp>",
+        "outer.<locals>.inner",
+    ];
+    let frames: Vec<_> = labels
+        .iter()
+        .copied()
+        .chain([
+            "block in PRIVATE@example.invalid",
+            "<PRIVATE_text>",
+            "outer.<locals>.PRIVATE()",
+        ])
+        .map(|function| json!({"inApp":true, "lineNo":42, "function":function}))
+        .collect();
+    let output = detail(issue(), event(json!(frames)));
+    for label in labels {
+        assert!(output.contains(&format!("file not shown:42 {label}\n")));
+    }
+}
+
+#[test]
 fn empty_page_next_link_and_missing_latest_are_distinct() {
     assert_eq!(
         list(json!([])),
@@ -563,11 +612,10 @@ fn failures_are_actionable_and_never_retried_or_rendered_as_empty_results() {
     limited
         .headers
         .push(Header::text("Retry-After", "37").unwrap());
-    let large = Response {
-        status: 200,
-        headers: vec![],
-        body: vec![b' '; 63 * 1024 + 1],
-    };
+    let mut reset = failure(429);
+    reset
+        .headers
+        .push(Header::text("X-Sentry-Rate-Limit-Reset", "1800000000").unwrap());
     for (reply, expected) in [
         (
             failure(401),
@@ -586,16 +634,16 @@ fn failures_are_actionable_and_never_retried_or_rendered_as_empty_results() {
             "Sentry rate limit reached (429). Wait 37 seconds before trying again.",
         ),
         (
+            reset,
+            "Sentry rate limit reached (429). Wait until 2027-01-15 08:00:00 UTC before trying again.",
+        ),
+        (
             failure(503),
             "Sentry returned a server error (503). Try again later.",
         ),
         (
             failure(408),
             "The Sentry request timed out. Try again later.",
-        ),
-        (
-            large,
-            "The Sentry response was too large. Reduce --limit or open the issue in Sentry.",
         ),
         (
             failure(200),
@@ -687,26 +735,52 @@ fn broker_reads_the_embedded_triage_skill() {
     assert_eq!(files[0].bytes, include_bytes!("../skills/sentry/SKILL.md"));
 }
 
-// The ordered HTTP fixture scripts responses only, so inject a transport timeout at the Wasm import.
-#[test]
-fn component_handles_transport_timeout_without_repeating_the_host_message() -> wasmtime::Result<()>
-{
+enum Reply {
+    Timeout,
+    Body(Vec<u8>),
+}
+
+#[derive(Default)]
+struct Streams {
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+// The SDK fixture caps bodies at 64 KiB and cannot inject a transport failure.
+fn invoke_with_replies(
+    args: &[&str],
+    replies: Vec<(&'static str, Reply)>,
+    expected: Result<(), u8>,
+) -> wasmtime::Result<Streams> {
+    use std::sync::OnceLock;
     use wasmtime::{
         Engine, Store,
         component::{Component, Linker, Resource, ResourceType, Val},
     };
-    let engine = Engine::default();
-    let wasm = Component::from_file(&engine, component())?;
-    let mut store = Store::new(&engine, String::new());
-    let mut linker = Linker::<String>::new(&engine);
+    static WASM: OnceLock<Component> = OnceLock::new();
+    let wasm = WASM.get_or_init(|| Component::from_file(&Engine::default(), component()).unwrap());
+    let engine = wasm.engine();
+    let mut store = Store::new(engine, (replies.into_iter(), Streams::default()));
+    let mut linker = Linker::<(std::vec::IntoIter<(&str, Reply)>, Streams)>::new(engine);
     let mut streams = linker.instance("dekopon:stdio/streams@0.1.0")?;
     streams.resource("writer", ResourceType::host::<()>(), |_, _| Ok(()))?;
     streams.func_wrap("stdout", |_, ()| Ok((Resource::<()>::new_own(0),)))?;
-    streams.func_new("[method]writer.write", |_, _, _, _| {
-        panic!("unexpected stdout")
+    streams.func_new("[method]writer.write", |mut store, _, args, results| {
+        let [Val::Resource(writer), Val::List(bytes)] = args else {
+            panic!("expected stdout bytes")
+        };
+        writer.resource_drop(&mut store)?;
+        for byte in bytes {
+            let Val::U8(b) = byte else {
+                panic!("expected byte")
+            };
+            store.data_mut().1.stdout.push(*b);
+        }
+        results[0] = Val::Result(Ok(None));
+        Ok(())
     })?;
     streams.func_wrap("write-stderr", |mut store, (text,): (String,)| {
-        store.data_mut().push_str(&text);
+        store.data_mut().1.stderr.push_str(&text);
         Ok(())
     })?;
     linker
@@ -715,7 +789,7 @@ fn component_handles_transport_timeout_without_repeating_the_host_message() -> w
     linker.instance("dekopon:http/client@1.1.0")?.func_new(
         "send",
         |mut store, _, args, results| {
-            assert!(store.data().is_empty(), "retried");
+            let (path, reply) = store.data_mut().0.next().expect("unexpected request");
             let [Val::Record(request)] = args else {
                 panic!("expected request")
             };
@@ -725,36 +799,156 @@ fn component_handles_transport_timeout_without_repeating_the_host_message() -> w
                     ("method".into(), Val::String("GET".into())),
                     (
                         "uri".into(),
-                        Val::String(format!("https://{HOST}{ROOT}{LIST}"))
+                        Val::String(format!("https://{HOST}{ROOT}{path}"))
                     ),
                     ("headers".into(), Val::List(vec![])),
                     ("body".into(), Val::List(vec![]))
                 ]
             );
-            store.data_mut().push_str("called\n");
-            results[0] = Val::Result(Err(Some(Box::new(Val::Record(vec![
-                ("code".into(), Val::Enum("timeout".into())),
-                ("message".into(), Val::String("PRIVATE_transport".into())),
-            ])))));
+            results[0] = Val::Result(match reply {
+                Reply::Timeout => Err(Some(Box::new(Val::Record(vec![
+                    ("code".into(), Val::Enum("timeout".into())),
+                    ("message".into(), Val::String("PRIVATE_transport".into())),
+                ])))),
+                Reply::Body(bytes) => Ok(Some(Box::new(Val::Record(vec![
+                    ("status".into(), Val::U16(200)),
+                    ("headers".into(), Val::List(vec![])),
+                    (
+                        "body".into(),
+                        Val::List(bytes.into_iter().map(Val::U8).collect()),
+                    ),
+                ])))),
+            });
             Ok(())
         },
     )?;
-    let instance = linker.instantiate(&mut store, &wasm)?;
+    let instance = linker.instantiate(&mut store, wasm)?;
     let invoke =
         instance.get_typed_func::<(String, String), (Result<(), u8>,)>(&mut store, "invoke")?;
     let CommandRunOutcome::Proposed {
         capability, input, ..
-    } = propose(&["issues"])
+    } = propose(args)
     else {
         panic!("expected proposal")
     };
     let (status,) = invoke.call(&mut store, (capability.to_string(), input.to_string()))?;
-    assert_eq!(status, Err(1));
+    let (remaining, streams) = store.into_data();
+    assert_eq!(remaining.len(), 0);
+    assert_eq!(status, expected, "{}", streams.stderr);
+    assert!(!streams.stderr.contains("PRIVATE"));
+    assert!(!String::from_utf8_lossy(&streams.stdout).contains("PRIVATE"));
+    Ok(streams)
+}
+
+#[test]
+fn component_handles_transport_timeout_without_repeating_the_host_message() -> wasmtime::Result<()>
+{
+    let output = invoke_with_replies(&["issues"], vec![(LIST, Reply::Timeout)], Err(1))?;
+    assert!(output.stdout.is_empty());
     assert_eq!(
-        store.data(),
-        "called\nThe Sentry request timed out. Try again later.\n"
+        output.stderr,
+        "The Sentry request timed out. Try again later.\n"
     );
     Ok(())
+}
+
+#[test]
+fn large_nested_event_keeps_project_frames_and_omits_context() -> wasmtime::Result<()> {
+    let frames: Vec<_> = (1..=58)
+        .map(|line| {
+            let mut own = frame();
+            own["lineNo"] = json!(line);
+            own["context"] = json!(vec![(line, "PRIVATE_source".repeat(8)); 7]);
+            own
+        })
+        .collect();
+    let mut data = event(json!(frames));
+    let exceptions = data["entries"][0]["data"]["values"].as_array_mut().unwrap();
+    exceptions.push(exceptions[0].clone());
+    let body = response(data).body;
+    assert!(body.len() > 100 * 1024);
+    let output = invoke_with_replies(
+        &["issue", "123"],
+        vec![
+            (ISSUE, Reply::Body(response(issue()).body)),
+            (LATEST, Reply::Body(body)),
+        ],
+        Ok(()),
+    )?;
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("NoMethodError at Shop::Cart#total"));
+    assert!(text.contains("app/models/cart.rb:58 total"));
+    assert_eq!(text.matches(" total\n").count(), 15);
+    assert!(text.len() < 1500);
+    Ok(())
+}
+
+#[test]
+fn response_limit_applies_to_lists_issues_and_events() -> wasmtime::Result<()> {
+    let mut item = issue();
+    item["title"] = json!("PRIVATE_title".repeat(8000));
+    let mut list_body = response(json!([item])).body;
+    list_body.resize(3 * 1024 * 1024, b' ');
+    let listed = invoke_with_replies(&["issues"], vec![(LIST, Reply::Body(list_body))], Ok(()))?;
+    assert!(String::from_utf8(listed.stdout).unwrap().contains(LINK));
+    assert!(listed.stderr.is_empty());
+
+    let too_large = || Reply::Body(vec![b' '; (4096 - 64) * 1024 + 1]);
+    for output in [
+        invoke_with_replies(&["issues"], vec![(LIST, too_large())], Err(1))?,
+        invoke_with_replies(&["issue", "123"], vec![(ISSUE, too_large())], Err(1))?,
+        invoke_with_replies(
+            &["issue", "123"],
+            vec![
+                (ISSUE, Reply::Body(response(item).body)),
+                (LATEST, too_large()),
+            ],
+            Err(1),
+        )?,
+    ] {
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            "The Sentry response was too large. Use a smaller --limit for lists or check Sentry directly.\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn release_sources_hide_addresses_and_keep_commits_and_versions() {
+    for (value, safe) in [
+        ("192.0.2.17", false),
+        ("app@192.0.2.17", false),
+        ("192.0.2.17@1.2.3", false),
+        ("2001:db8::1", false),
+        ("PRIVATE@1.2.3-example.invalid", false),
+        ("PRIVATE@1.2.3-rc.example.invalid", false),
+        ("PRIVATE@1.2.3.example.invalid", false),
+        ("PRIVATE@example.invalid", false),
+        ("a1b2c3d", true),
+        ("0123456789abcdef0123456789abcdef01234567", true),
+        ("app@a1b2c3d", true),
+        ("v1.2.3", true),
+        ("app@1.2.3+7", true),
+        ("1.2.3-rc.1", true),
+    ] {
+        for release in [json!(value), json!({"version":value}), Value::Null] {
+            let mut data = event(json!([frame()]));
+            if release.is_null() {
+                data["tags"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"key":"release","value":value}));
+            }
+            data["release"] = release;
+            let output = detail(issue(), data);
+            assert_eq!(output.contains(value), safe, "{value}");
+            let shown = if safe { value } else { "not shown" };
+            assert!(output.contains(&format!("Release {shown}\n")));
+        }
+    }
 }
 
 #[test]
@@ -778,10 +972,10 @@ fn missing_locations_and_unsafe_labels_do_not_mask_safe_details() {
         ));
         assert!(output.contains(LINK));
     }
-    assert!(opened.contains("Release not given\nfile not shown:42 total"));
+    assert!(opened.contains("Release not shown\nfile not shown:42 total"));
     let mut data = event(json!([]));
     data["entries"] = json!([{"type":"stacktrace","data":{"frames":[frame()]}}]);
-    data["release"] = json!("PRIVATE_name@1.2.3.example.invalid");
+    data["release"] = Value::Null;
     assert!(detail(issue(), data.clone()).contains("Release not given"));
     data["release"] = json!("app@1.2.3+7");
     assert!(detail(issue(), data).contains("Release app@1.2.3+7\napp/models/cart.rb:42 total"));

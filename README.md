@@ -9,7 +9,9 @@ back to source. Only Sentry shows the private message.
 
 Install the released `sentry-provider.wasm` in the broker and mount its skill.
 Set the API hostname without a scheme, the organization slug, the numeric
-project ID and the exact environment name.
+project ID and the exact environment name. For hosted Sentry, use the
+organization's own hostname (such as `sample.sentry.io`) so pasted issue
+links match the configured host.
 
 ```yaml
 providerSettings:
@@ -24,8 +26,9 @@ Limit the service account to that project and start with `event:read`.
 Keep the bearer credential in the broker's secret store. Bind it to these
 two capabilities, HTTPS GET on the configured host and the path prefix
 `/api/0/organizations/sample/issues/`. Allow one request for the list and
-two for a detail. Set the broker response limit above the component's
-63 KiB body limit to leave room for headers.
+two for a detail. Use the broker's default 4 MiB response limit. The
+component accepts bodies up to 4,032 KiB, leaving 64 KiB for headers.
+If the broker limit is exceeded first, the broker rejects the call.
 
 Add this Cedar grant for the triage group on an agent its members can already
 use. Replace the group and agent names to match the deployment.
@@ -43,6 +46,8 @@ when { context has agent && context.agent == "assistant"
 Check the configuration with `dekopon-brokerd check`. Compare counts with
 the Sentry page before granting wider access. Code identifiers, relative
 Ruby and Python paths and release identifiers can themselves contain names.
+The provider shows hexadecimal commits and three-part versions, optionally
+prefixed with `package@`. Other release labels may be hidden.
 Use the link or issue number if a short ID fails to resolve.
 
 ## Local validation

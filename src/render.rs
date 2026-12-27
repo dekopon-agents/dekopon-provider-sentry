@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::io::Write;
 
 use crate::List;
-use crate::api::{Config, Error, Event, EventData, Issue, short_id, slug};
+use crate::api::{Config, Error, Event, EventData, Issue, number, short_id, slug};
 use dekopon_provider_sdk::provider::Stdout;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -30,6 +31,29 @@ fn code_type(s: &str) -> bool {
     s.split("::").all(name) || s.split('.').all(name)
 }
 
+fn function_label(s: &str) -> bool {
+    if matches!(
+        s,
+        "<main>"
+            | "<module>"
+            | "<lambda>"
+            | "<listcomp>"
+            | "<dictcomp>"
+            | "<setcomp>"
+            | "<genexpr>"
+    ) {
+        return true;
+    }
+    let base = s.strip_suffix(['!', '?', '=']).unwrap_or(s);
+    if let Some(method) = base
+        .strip_prefix("block in ")
+        .or_else(|| base.strip_prefix("rescue in "))
+    {
+        return ruby_name(method);
+    }
+    ruby_name(base) || base.split(".<locals>.").all(code_type)
+}
+
 fn source_file(platform: Option<&str>, file: &str) -> bool {
     let mut parts = file.rsplit('/');
     let Some((stem, ext)) = parts.next().and_then(|base| base.rsplit_once('.')) else {
@@ -40,6 +64,15 @@ fn source_file(platform: Option<&str>, file: &str) -> bool {
         (Some("ruby"), "rb" | "erb" | "rake") | (Some("python"), "py")
     ) && stem.split('.').all(slug)
         && parts.all(slug)
+}
+
+// Keep the end of a validated identifier or path so it can still be found in source.
+fn abbreviate(text: &str, budget: usize) -> Cow<'_, str> {
+    if text.len() <= budget {
+        return Cow::Borrowed(text);
+    }
+    let start = text.len() - budget.saturating_sub(3);
+    Cow::Owned(format!("...{}", &text[text.ceil_char_boundary(start)..]))
 }
 
 impl Issue {
@@ -58,7 +91,7 @@ impl Issue {
         }
     }
 
-    fn summary(&self, out: &mut Stdout, config: &Config) -> Result<(), Error> {
+    fn summary(&self, config: &Config) -> String {
         let id = self
             .short_id
             .as_deref()
@@ -84,21 +117,28 @@ impl Issue {
         } else {
             "people"
         };
-        writeln!(
-            out,
-            "{id} {kind} at {} | {events} {event_label}, {people} {people_label} | first {} last {} | {}",
-            self.place(),
+        let facts = format!(
+            " | {events} {event_label}, {people} {people_label} | first {} last {} | {}",
             timestamp(self.first_seen.as_deref()),
             timestamp(self.last_seen.as_deref()),
             config.link(self)
-        )?;
-        Ok(())
+        );
+        let label = format!("{} {} at ", abbreviate(id, 40), abbreviate(kind, 48));
+        // Leave room for the window, pagination and privacy notice around ten rows.
+        let room = 278usize
+            .saturating_sub(label.len() + facts.len())
+            .max(NO_FILE.len());
+        format!("{label}{}{facts}", abbreviate(self.place(), room))
     }
 }
 
 fn timestamp(value: Option<&str>) -> &str {
     value
-        .filter(|s| !s.contains(char::is_control) && OffsetDateTime::parse(s, &Rfc3339).is_ok())
+        .filter(|s| {
+            s.len() <= 35
+                && !s.contains(char::is_control)
+                && OffsetDateTime::parse(s, &Rfc3339).is_ok()
+        })
         .unwrap_or("?")
 }
 
@@ -131,7 +171,7 @@ pub(crate) fn list(
         writeln!(out, "Skipped {dropped} outside the configured project.")?;
     }
     for issue in matching.take(shown) {
-        issue.summary(out, config)?;
+        writeln!(out, "{}", issue.summary(config))?;
     }
     writeln!(out, "{HIDDEN}")?;
     Ok(())
@@ -143,22 +183,27 @@ pub(crate) fn detail(
     issue: &Issue,
     event: Event,
 ) -> Result<(), Error> {
-    issue.summary(out, config)?;
+    let summary = issue.summary(config);
     let status = issue
         .status
         .as_deref()
         .filter(|s| matches!(*s, "unresolved" | "resolved" | "ignored" | "muted"))
         .unwrap_or("unknown");
-    writeln!(out, "Status {status} | environment {}", config.environment)?;
+    let mut detail = Vec::new();
+    writeln!(
+        detail,
+        "Issue totals | {summary}\nStatus {status} | environment {}",
+        config.environment
+    )?;
     match event {
         Event::Absent => writeln!(
-            out,
+            detail,
             "No event found in {}. Check the issue link.",
             config.environment
         )?,
         Event::Hidden(reason) => {
             writeln!(
-                out,
+                detail,
                 "Event hidden because its environment {reason}. For the latest in {}, run sentry issue {}.",
                 config.environment, issue.id
             )?;
@@ -168,41 +213,59 @@ pub(crate) fn detail(
                 .release
                 .as_ref()
                 .and_then(|r| r.as_str().or_else(|| r["version"].as_str()))
-                .or_else(|| data.tags("release").next())
-                .filter(|s| release_id(s))
-                .unwrap_or("not given");
-            writeln!(out, "Release {release}")?;
-            frames(out, &data)?;
+                .or_else(|| data.tags("release").next());
+            let shown = match release {
+                Some(id) if release_id(id) => id,
+                Some(_) => "not shown",
+                None => "not given",
+            };
+            writeln!(detail, "Release {shown}")?;
+            frames(&mut detail, &data)?;
         }
     }
-    writeln!(out, "{HIDDEN}")?;
+    writeln!(detail, "{HIDDEN}")?;
+    out.write_all(&detail)?;
     Ok(())
 }
 
 fn release_id(value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
     let version = match value.split_once('@') {
+        Some((package, version)) if package.split('.').all(|part| slug(part) && !number(part)) => {
+            version
+        }
+        Some(_) => return false,
         None => value,
-        Some((package, version)) => {
-            if !package.split('.').all(slug) {
-                return false;
-            }
-            let core = version.split(['+', '-']).next().unwrap_or("");
-            let mut numbers = core.strip_prefix('v').unwrap_or(core).split('.');
-            if !(0..3).all(|_| numbers.next().is_some_and(crate::api::number))
-                || numbers.next().is_some()
+    };
+    if (7..=64).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    let version = match version.split_once('+') {
+        Some((version, build)) if slug(build) => version,
+        Some(_) => return false,
+        None => version,
+    };
+    // A dotted prerelease after a package name can turn the whole label into an email address.
+    let core = match version.split_once('-') {
+        Some((core, suffix)) => {
+            if !slug(suffix)
+                && !suffix
+                    .split_once('.')
+                    .is_some_and(|(label, n)| slug(label) && number(n))
             {
                 return false;
             }
-            version
+            core
         }
+        None => version,
     };
-    !version.is_empty()
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    let mut parts = core.strip_prefix('v').unwrap_or(core).split('.');
+    (0..3).all(|_| parts.next().is_some_and(number)) && parts.next().is_none()
 }
 
-fn frames(out: &mut Stdout, event: &EventData) -> Result<(), Error> {
+fn frames(out: &mut Vec<u8>, event: &EventData) -> Result<(), Error> {
     let newest = event.newest_frames();
     let in_app = newest.clone().any(|frame| frame.in_app == Some(true));
     if !in_app {
@@ -224,17 +287,17 @@ fn frames(out: &mut Stdout, event: &EventData) -> Result<(), Error> {
             .as_deref()
             .filter(|s| source_file(platform, s))
             .unwrap_or(NO_FILE);
-        write!(out, "{file}")?;
-        if let Some(line) = frame.line_no {
-            write!(out, ":{line}")?;
+        let line = frame.line_no.map_or_else(String::new, |n| format!(":{n}"));
+        let function = frame
+            .function
+            .as_deref()
+            .filter(|s| function_label(s))
+            .map_or_else(String::new, |s| format!(" {}", abbreviate(s, 64)));
+        let row = format!("{}{line}{function}\n", abbreviate(file, 128));
+        if out.len() + row.len() + HIDDEN.len() + 1 >= 1500 {
+            break;
         }
-        if let Some(function) = frame.function.as_deref().filter(|s| {
-            let base = s.strip_suffix(['!', '?', '=']).unwrap_or(s);
-            ruby_name(base) || code_type(base) || matches!(*s, "<module>" | "<lambda>")
-        }) {
-            write!(out, " {function}")?;
-        }
-        writeln!(out)?;
+        out.extend_from_slice(row.as_bytes());
     }
     Ok(())
 }
