@@ -1,0 +1,3 @@
+target/
+sentry-provider.wasm
+sentry-provider.wasm.sha256
