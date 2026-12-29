@@ -33,6 +33,10 @@ pub enum Error {
     Forbidden,
     #[error("Sentry could not find this resource (404). Check the link or use the issue number.")]
     Missing,
+    #[error(
+        "Sentry could not find the configured organization, project or environment (404). Ask the operator to check the settings."
+    )]
+    MissingScope,
     #[error("Sentry rate limit reached (429). Wait {0} before trying again.")]
     RateLimited(String),
     #[error("Sentry returned a server error ({0}). Try again later.")]
@@ -64,11 +68,11 @@ impl Failure for Error {
             Self::Request(_) => Code::new("invalid-request"),
             Self::Login => Code::new("unauthorized"),
             Self::Forbidden => Code::new("forbidden"),
-            Self::Missing => Code::new("not-found"),
-            Self::RateLimited(_) => Code::new("rate-limited"),
+            Self::Missing | Self::MissingScope => Code::new("not-found"),
+            Self::RateLimited(_) => Code::new("rate-limited").exiting(75),
             Self::Server(_) => Code::new("server-error"),
             Self::Status(_) => Code::new("http-error"),
-            Self::Timeout => Code::new("timeout"),
+            Self::Timeout => Code::new("timeout").exiting(124),
             Self::Large => Code::new("response-too-large"),
             Self::Json(_) => Code::new("invalid-json"),
             Self::Data(_) => Code::new("invalid-data"),
@@ -202,7 +206,10 @@ impl<'a> Config<'a> {
             query.push_str("%20firstSeen%3A-");
             query.push_str(&options.since);
         }
-        let response = self.get(http, &query)?;
+        let response = match self.get(http, &query) {
+            Err(Error::Missing) => return Err(Error::MissingScope),
+            result => result?,
+        };
         let more = headers(&response.headers, "link").any(|line| {
             line.split(',').any(|link| {
                 let param = |name| {
