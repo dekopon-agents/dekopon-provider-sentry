@@ -1,3 +1,4 @@
+use dekopon_broker_host::{HttpHostCeilings, HttpRequest, RequestRules};
 use dekopon_provider_sdk::{
     CommandRunOutcome, EffectKind,
     provider::{self, Header, Request, Response},
@@ -200,7 +201,7 @@ fn list_breaks_people_ties_by_events_and_distinguishes_lifetime() {
     widespread["userCount"] = json!(32);
     let mut page = response(json!([issue(), busy, widespread]));
     page.headers.push(Header::text("X-Hits", "3").unwrap());
-    let output = success(run(&["issues"], vec![(LIST, page)]));
+    let output = success(run(&["issues", "--since", "24h"], vec![(LIST, page)]));
     assert!(output.starts_with("24h | production | errors | 3 of 3 shown\n"));
     assert!(!output.contains("More available"));
     let rows: Vec<_> = output.lines().skip(2).collect();
@@ -240,7 +241,7 @@ fn links_short_ids_and_numbers_open_the_same_issue() {
     let expected = detail(issue(), event(json!([frame()])));
     for reference in [
         LINK,
-        "https://sample.example.invalid/issues/123/?project=7",
+        "https://sample.example.invalid/issues/123/?project=8&environment=staging",
         "APP-1A",
     ] {
         let path = if reference == "APP-1A" {
@@ -1125,6 +1126,93 @@ fn missing_locations_and_unsafe_labels_do_not_mask_safe_details() {
     assert!(detail(issue(), data.clone()).contains("Release not given"));
     data["release"] = json!("app@1.2.3+7");
     assert!(detail(issue(), data).contains("Release app@1.2.3+7\napp/models/cart.rb:42 total"));
+}
+
+#[test]
+fn readme_bearer_covers_the_issue_requests_and_refuses_another_host() {
+    let yaml = |file: &str| -> Value {
+        let source = include_str!("../README.md")
+            .split_once(&format!("```yaml\n# {file}\n"))
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        dekopon_core::yaml::from_slice(source.as_bytes()).unwrap()
+    };
+    let broker = yaml("broker.yaml");
+    let map = yaml("secret-map.yaml");
+    let entry = &map["secrets"][0];
+    assert_eq!(broker["providerSettings"]["sentry"], settings());
+    assert_eq!(
+        broker["agents"]["assistant"]["credentials"]["sentry"]["default"],
+        json!([entry["drn"]])
+    );
+    assert_eq!(entry["destinations"], json!([HOST]));
+    let sentry = &broker["capabilities"]["sentry"];
+    for (capability, paths, budget) in [
+        ("sentry.issues.list", &[LIST][..], 1),
+        (
+            "sentry.issue.read",
+            &[ISSUE, LATEST, "123/events/deadbeef/"][..],
+            2,
+        ),
+    ] {
+        let mut http = sentry["constraints"]["http"].clone();
+        http["maxRequests"] =
+            sentry["capabilities"][capability]["constraints"]["http"]["maxRequests"].clone();
+        assert_eq!(http["maxRequests"], budget);
+        assert_eq!(http["allowedHosts"], json!([HOST]));
+        assert_eq!(http["allowedMethods"], json!(["GET"]));
+        let mut secret = entry["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["capabilities"] == json!([capability]))
+            .unwrap()
+            .clone();
+        assert_eq!(secret["sink"], "httpBearer");
+        assert_eq!(secret["maxInjections"], budget);
+        assert_eq!(secret["allowedMethods"], http["allowedMethods"]);
+        let fields = secret.as_object_mut().unwrap();
+        fields.remove("capabilities");
+        secret["bindingId"] = fields.remove("id").unwrap();
+        secret["secret"] = entry["drn"].clone();
+        // Let the HTTP grant through so only the bearer binding can reject this host.
+        http["allowedHosts"] = json!([HOST, "other.example.invalid"]);
+        let rules = RequestRules {
+            grant: &serde_json::from_value(http).unwrap(),
+            secret: Some(&serde_json::from_value(secret).unwrap()),
+            logins: &[],
+            assertion: None,
+            slots: &Default::default(),
+            ceilings: &HttpHostCeilings::default(),
+            authorizer: None,
+        };
+        let check = |uri| {
+            rules.check(HttpRequest {
+                method: "GET".into(),
+                uri,
+                headers: vec![],
+                body: vec![],
+            })
+        };
+        for path in paths {
+            check(format!("https://{HOST}{ROOT}{path}")).unwrap();
+        }
+        for uri in [
+            format!("https://other.example.invalid{ROOT}{}", paths[0]),
+            format!(
+                "https://{HOST}/api/0/organizations/other/issues/{}",
+                paths[0]
+            ),
+        ] {
+            assert_eq!(
+                check(uri).unwrap_err().code,
+                dekopon_core::HttpErrorCode::Denied
+            );
+        }
+    }
 }
 
 #[test]
