@@ -897,6 +897,7 @@ dependencies = [
  "cedar-policy",
  "clap",
  "dekopon-broker-host",
+ "dekopon-core",
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",
  "http",

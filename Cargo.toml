@@ -25,6 +25,7 @@ time = { version = "0.3", default-features = false, features = ["parsing"] }
 [dev-dependencies]
 cedar-policy = { version = "=4.16.0", default-features = false }
 dekopon-broker-host = "=0.151.0"
+dekopon-core = "=0.151.0"
 dekopon-provider-sdk-testkit = "=0.151.0"
 wasmtime = { version = "50.0.4", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
 
