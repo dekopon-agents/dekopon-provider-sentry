@@ -551,6 +551,36 @@ fn newest_project_frames_or_five_fallback_frames_fit_the_budget() {
 }
 
 #[test]
+fn thread_frames_are_used_only_when_other_stacks_have_no_frames() {
+    let frames: Vec<_> = (1..=16)
+        .map(|line| json!({"inApp":true,"filename":"cart.rb","lineNo":line}))
+        .collect();
+    let mut data = event(json!([]));
+    data["entries"] = json!([
+        {"type":"message","data":{"formatted":"PRIVATE_message"}},
+        {"type":"threads","data":{"values":[
+            {"name":"PRIVATE_thread","stacktrace":{"frames":frames}},
+            {"stacktrace":null},
+            {"stacktrace":{"frames":[{"inApp":false,"filename":"PRIVATE_library.rb"}]}}
+        ]}}
+    ]);
+    let output = detail(issue(), data.clone());
+    assert!(output.contains("cart.rb:16\ncart.rb:15\n"), "{output}");
+    assert!(output.ends_with(&format!("cart.rb:2\n1 older frame not shown.\n{HIDDEN}\n")));
+
+    data["entries"][0] = event(json!([]))["entries"][0].take();
+    assert_eq!(detail(issue(), data.clone()), output);
+    let expected = detail(issue(), event(json!([frame()])));
+    for primary in [
+        event(json!([frame()]))["entries"][0].take(),
+        json!({"type":"stacktrace","data":{"frames":[frame()]}}),
+    ] {
+        data["entries"][0] = primary;
+        assert_eq!(detail(issue(), data.clone()), expected);
+    }
+}
+
+#[test]
 fn empty_stack_has_no_fallback_announcement() {
     let output = detail(issue(), event(json!([])));
     assert!(output.ends_with(&format!("This event has no stack frames.\n{HIDDEN}\n")));

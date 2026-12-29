@@ -457,7 +457,10 @@ pub(crate) struct EventData {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Entry {
     Exception {
-        data: Exceptions,
+        data: StackValues,
+    },
+    Threads {
+        data: StackValues,
     },
     Stacktrace {
         data: Stack,
@@ -467,12 +470,12 @@ enum Entry {
 }
 
 #[derive(Deserialize)]
-struct Exceptions {
-    values: Vec<Exception>,
+struct StackValues {
+    values: Vec<StackValue>,
 }
 
 #[derive(Deserialize)]
-struct Exception {
+struct StackValue {
     stacktrace: Option<Stack>,
 }
 
@@ -492,17 +495,37 @@ pub(crate) struct Frame {
     pub in_app: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
+enum FrameSource {
+    Event,
+    Threads,
+}
+
 impl EventData {
     pub fn newest_frames(&self) -> impl Iterator<Item = &Frame> + Clone {
+        let frames = self.frames(FrameSource::Event);
+        if frames.clone().next().is_some() {
+            frames
+        } else {
+            self.frames(FrameSource::Threads)
+        }
+    }
+
+    fn frames(&self, source: FrameSource) -> impl Iterator<Item = &Frame> + Clone {
         self.entries
             .iter()
-            .flat_map(|entry| {
-                let (exceptions, stack) = match entry {
-                    Entry::Exception { data } => (data.values.as_slice(), None),
-                    Entry::Stacktrace { data } => (&[][..], Some(data)),
-                    Entry::Other => (&[][..], None),
+            .flat_map(move |entry| {
+                let (values, stack) = match (source, entry) {
+                    (FrameSource::Event, Entry::Exception { data })
+                    | (FrameSource::Threads, Entry::Threads { data }) => {
+                        (data.values.as_slice(), None)
+                    }
+                    (FrameSource::Event, Entry::Stacktrace { data }) => (&[][..], Some(data)),
+                    (FrameSource::Event, Entry::Threads { .. })
+                    | (FrameSource::Threads, Entry::Exception { .. } | Entry::Stacktrace { .. })
+                    | (_, Entry::Other) => (&[][..], None),
                 };
-                exceptions
+                values
                     .iter()
                     .filter_map(|e| e.stacktrace.as_ref())
                     .chain(stack)
