@@ -3,9 +3,15 @@ name: sentry
 description: Use a Sentry link or answer "what's breaking" for the configured project and environment.
 ---
 
-Start with `sentry issues --since 24h`. The ranking counts people affected.
-Use `--new` to focus on errors first seen in that window.
-Keep the window and environment with the counts. Mention if more results exist.
+Start with `sentry issues --since 24h` (one GET). Errors rank by people affected.
+Ties show most events first among fetched errors. A busier tie may be missing.
+Use `--new` for errors first seen in that window. “first in window” dates the
+first event in the period. “lifetime first” dates the issue when available.
+
+Report the window, environment, number shown and total when known. Keep “at least”
+for capped totals. If more are available, repeat with `--limit 25`, keeping
+`--since` and `--new`. At 25, a shorter window narrows the search and can
+exclude errors. At `--since 1h` and 25, say that more remain.
 
 Open one with `sentry issue APP-42` using the listed short ID, number or link.
 If given a Sentry link, open it directly. Quote links containing query strings.

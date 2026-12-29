@@ -23,6 +23,15 @@ pub struct Sentry;
 )]
 pub enum Args {
     /// Rank unresolved errors by people affected (one GET).
+    ///
+    /// Among fetched errors, ties show most events first. The header shows how
+    /// many are listed and the total when known. A capped total says "at least".
+    /// "first in window" is the first event in this period. "lifetime first"
+    /// is the issue's first event when available.
+    ///
+    /// If more are available, keep your filters and raise the limit, as in
+    /// sentry issues --since 24h --limit 25. At 25, a shorter window narrows
+    /// the search. At --since 1h and 25, both limits are reached.
     Issues(List),
     /// Show one error and its newest project frames (up to two GETs).
     Issue(Read),
@@ -51,6 +60,8 @@ pub struct Read {
 }
 
 impl List {
+    const MAX_LIMIT: u8 = 25;
+
     fn validate(&self) -> Result<(), Error> {
         let span = self
             .since
@@ -64,7 +75,7 @@ impl List {
         }) {
             return Err(Error::Window);
         }
-        if !(1..=25).contains(&self.limit) {
+        if !(1..=Self::MAX_LIMIT).contains(&self.limit) {
             return Err(Error::Limit);
         }
         Ok(())
@@ -108,8 +119,8 @@ impl Capability for List {
         list.validate()?;
         let settings = settings.into_inner();
         let config = Config::parse(&settings)?;
-        let (issues, more) = config.list(&http, &list)?;
-        render::list(out, &config, &list, issues, more)
+        let (issues, coverage) = config.list(&http, &list)?;
+        render::list(out, &config, &list, issues, coverage)
     }
 }
 

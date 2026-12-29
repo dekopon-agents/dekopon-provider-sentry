@@ -14,6 +14,7 @@ const LIST: &str = "?project=7&environment=production&statsPeriod=24h&sort=user&
 const ISSUE: &str = "123/?environment=production";
 const LATEST: &str = "123/events/latest/?environment=production";
 const HIDDEN: &str = "Message not shown: it may hold personal data. Open the link to read it.";
+const RANK: &str = "Ranked by people affected. Ties show most events first among fetched errors.";
 
 fn component() -> PathBuf {
     std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
@@ -155,6 +156,15 @@ fn component_matches_read_only_manifest_and_help() {
             ] {
                 assert!(stdout.contains(text));
             }
+        } else if args[0] == "issues" {
+            let skill = include_str!("../skills/sentry/SKILL.md");
+            let dates = ["first in window", "lifetime first"];
+            let ranking = ["people affected", "most events first"];
+            let coverage = ["--limit 25", "--since 1h", "total"];
+            for text in dates.into_iter().chain(ranking).chain(coverage) {
+                assert!(stdout.contains(text), "{text}");
+                assert!(skill.contains(text), "{text}");
+            }
         }
     }
 }
@@ -175,8 +185,53 @@ fn list_sends_one_bounded_query_and_reports_extra_rows_and_projects() {
     assert_eq!(
         output,
         format!(
-            "14d | production | 1 new error shown (more available)\nSkipped 1 outside the configured project.\nAPP-1A NoMethodError at Shop::Cart#total | 86 events, 21 people | first 2026-03-01T04:05:06Z last 2026-03-02T03:04:05.001Z | {LINK}\n{HIDDEN}\n"
+            "14d | production | new errors | 1 shown\n{RANK}\nMore available. Run sentry issues --since 14d --new --limit 25\nSkipped 1 outside the configured project.\nAPP-1A NoMethodError at Shop::Cart#total | 86 events, 21 people | first in window 2026-03-01T04:05:06Z last 2026-03-02T03:04:05.001Z | {LINK}\n{HIDDEN}\n"
         )
+    );
+}
+
+#[test]
+fn list_breaks_people_ties_by_events_and_distinguishes_lifetime() {
+    let mut busy = issue();
+    busy["count"] = json!("120");
+    busy["lifetime"]["firstSeen"] = json!("2025-01-02T03:04:05Z");
+    let mut widespread = issue();
+    widespread["count"] = json!(2);
+    widespread["userCount"] = json!(32);
+    let mut page = response(json!([issue(), busy, widespread]));
+    page.headers.push(Header::text("X-Hits", "3").unwrap());
+    let output = success(run(&["issues"], vec![(LIST, page)]));
+    assert!(output.starts_with("24h | production | errors | 3 of 3 shown\n"));
+    assert!(!output.contains("More available"));
+    let rows: Vec<_> = output.lines().skip(2).collect();
+    assert!(rows[0].contains("2 events, 32 people"));
+    assert!(rows[1].contains("120 events, 21 people | lifetime first 2025-01-02T03:04:05Z"));
+    assert!(rows[1].contains("first in window 2026-03-01T04:05:06Z"));
+    assert!(rows[2].contains("86 events, 21 people"));
+}
+
+#[test]
+fn cut_lists_report_totals_and_the_remaining_options() {
+    let cut = |since: &str, limit: &str, hits: &str| {
+        let query = LIST
+            .replace("24h", since)
+            .replace("limit=10", &format!("limit={limit}"));
+        let mut page = response(json!(vec![issue(); limit.parse().unwrap()]));
+        page.headers.push(Header::text("x-hits", hits).unwrap());
+        page.headers
+            .push(Header::text("X-Max-Hits", "500").unwrap());
+        let args = ["issues", "--since", since, "--limit", limit];
+        success(run(&args, vec![(&query, page)]))
+    };
+    let default = cut("24h", "10", "37");
+    assert!(default.starts_with("24h | production | errors | 10 of 37 shown\n"));
+    assert!(default.contains("More available. Run sentry issues --since 24h --limit 25"));
+    let capped = cut("2h", "25", "500");
+    assert!(capped.contains("25 of at least 500 shown"));
+    assert!(capped.contains("Narrow the search with sentry issues --since 1h --limit 25"));
+    let shortest = cut("1h", "25", "37");
+    assert!(
+        shortest.contains("More available. Already at maximum --limit 25 and minimum --since 1h.")
     );
 }
 
@@ -547,7 +602,7 @@ fn newest_project_frames_or_five_fallback_frames_fit_the_budget() {
     let ten = list(json!(vec![issue(); 10]));
     assert!(ten.len() < 3000);
     assert_eq!(ten.matches("APP-1A").count(), 10);
-    assert!(!ten.contains("more available"));
+    assert!(!ten.contains("More available"));
 }
 
 #[test]
@@ -646,14 +701,19 @@ fn recognized_stack_labels_survive_a_hidden_file() {
 fn empty_page_next_link_and_missing_latest_are_distinct() {
     assert_eq!(
         list(json!([])),
-        format!("24h | production | 0 errors shown\n{HIDDEN}\n")
+        format!("24h | production | errors | 0 shown\n{RANK}\n{HIDDEN}\n")
     );
-    for more in [true, false] {
+    let bad = Some("PRIVATE_bad");
+    for (more, hits) in [(true, None), (false, None), (true, bad), (true, Some("1"))] {
         let mut page = response(json!([issue()]));
+        if let Some(hits) = hits {
+            page.headers.push(Header::text("X-Hits", hits).unwrap());
+        }
         page.headers.push(Header::text("Link",format!(r#"<https://example.invalid/prev>; rel="previous"; results="true", <https://example.invalid/next>; rel="next"; results="{more}"; cursor="PRIVATE_cursor""#)).unwrap());
         let output = success(run(&["issues"], vec![(LIST, page)]));
+        assert!(output.starts_with("24h | production | errors | 1 shown\n"));
         assert_eq!(
-            output.lines().next().unwrap().contains("more available"),
+            output.contains("More available. Run sentry issues --since 24h --limit 25"),
             more
         );
     }
@@ -1046,15 +1106,16 @@ fn missing_locations_and_unsafe_labels_do_not_mask_safe_details() {
     item["status"] = json!("PRIVATE_status");
     item["firstSeen"] = json!("2026-03-01\n04:05:06Z");
     item["lastSeen"] = json!("PRIVATE_last_seen");
+    item["lifetime"]["firstSeen"] = json!("PRIVATE_lifetime");
     item["count"] = json!(1);
     item["userCount"] = json!(1);
     let mut data = event(json!([{"function":"total","lineNo":42,"inApp":true}]));
     data["release"] = json!("PRIVATE_release@example.invalid");
     let opened = detail(item.clone(), data);
     for output in [list(json!([item])), opened.clone()] {
-        assert!(output.contains(
-            "ID not given RecordNotFound at file not shown | 1 event, 1 person | first ? last ?"
-        ));
+        let safe = "ID not given RecordNotFound at file not shown | 1 event, 1 person";
+        assert!(output.contains(safe));
+        assert!(output.contains("? last ?"));
         assert!(output.contains(LINK));
     }
     assert!(opened.contains("Release not shown\nfile not shown:42 total"));

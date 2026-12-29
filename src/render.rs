@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use crate::List;
-use crate::api::{Config, Error, Event, EventData, Issue, number, short_id, slug};
+use crate::api::{Config, Coverage, Error, Event, EventData, Issue, number, short_id, slug};
 use dekopon_provider_sdk::provider::Stdout;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -91,7 +91,7 @@ impl Issue {
         }
     }
 
-    fn summary(&self, config: &Config) -> String {
+    fn summary(&self, config: &Config, first_label: &str) -> String {
         let id = self
             .short_id
             .as_deref()
@@ -118,7 +118,7 @@ impl Issue {
             "people"
         };
         let facts = format!(
-            " | {events} {event_label}, {people} {people_label} | first {} last {} | {}",
+            " | {events} {event_label}, {people} {people_label} | {first_label} {} last {} | {}",
             timestamp(self.first_seen.as_deref()),
             timestamp(self.last_seen.as_deref()),
             config.link(self)
@@ -146,32 +146,54 @@ pub(crate) fn list(
     out: &mut Stdout,
     config: &Config,
     options: &List,
-    issues: Vec<Issue>,
-    more: bool,
+    mut issues: Vec<Issue>,
+    coverage: Coverage,
 ) -> Result<(), Error> {
+    issues.sort_by_key(|issue| std::cmp::Reverse((issue.user_count, issue.count)));
     let matching = issues
         .iter()
         .filter(|issue| issue.project.id == config.project);
     let count = matching.clone().count();
     let dropped = issues.len() - count;
     let shown = count.min(options.limit.into());
-    let tail = if more || issues.len() > options.limit.into() {
-        " (more available)"
-    } else {
-        ""
+    let (total, more) = match coverage {
+        Coverage::Exact(n) => (format!(" of {n}"), n > issues.len()),
+        Coverage::AtLeast(n) => (format!(" of at least {n}"), n > issues.len()),
+        Coverage::More => (String::new(), true),
+        Coverage::Unknown => (String::new(), false),
     };
     let scope = if options.new { "new " } else { "" };
-    let noun = if shown == 1 { "error" } else { "errors" };
     writeln!(
         out,
-        "{} | {} | {shown} {scope}{noun} shown{tail}",
+        "{} | {} | {scope}errors | {shown}{total} shown\nRanked by people affected. Ties show most events first among fetched errors.",
         options.since, config.environment
     )?;
+    if more || count > shown {
+        let max = List::MAX_LIMIT;
+        let new = if options.new { " --new" } else { "" };
+        let since = &options.since;
+        let next = if options.limit < max {
+            format!("Run sentry issues --since {since}{new} --limit {max}")
+        } else if since != "1h" {
+            format!("Narrow the search with sentry issues --since 1h{new} --limit {max}")
+        } else {
+            format!("Already at maximum --limit {max} and minimum --since 1h.")
+        };
+        writeln!(out, "More available. {next}")?;
+    }
     if dropped > 0 {
         writeln!(out, "Skipped {dropped} outside the configured project.")?;
     }
     for issue in matching.take(shown) {
-        writeln!(out, "{}", issue.summary(config))?;
+        let date = issue
+            .lifetime
+            .as_ref()
+            .and_then(|l| l.first_seen.as_deref());
+        let first = match date {
+            Some(s) => format!("lifetime first {} | first in window", timestamp(Some(s))),
+            None => "first in window".into(),
+        };
+        writeln!(out, "{}", issue.summary(config, &first))?;
     }
     writeln!(out, "{HIDDEN}")?;
     Ok(())
@@ -183,7 +205,7 @@ pub(crate) fn detail(
     issue: &Issue,
     event: Event,
 ) -> Result<(), Error> {
-    let summary = issue.summary(config);
+    let summary = issue.summary(config, "first");
     let status = issue
         .status
         .as_deref()
