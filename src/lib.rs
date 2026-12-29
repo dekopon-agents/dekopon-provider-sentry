@@ -27,7 +27,8 @@ pub enum Args {
     /// Among fetched errors, ties show most events first. The header shows how
     /// many are listed and the total when known. A capped total says "at least".
     /// "first in window" is the first event in this period. "lifetime first"
-    /// is the issue's first event when available.
+    /// is the issue's first event when available. List times show whole seconds
+    /// and keep the original time zone.
     ///
     /// If more are available, keep your filters and raise the limit, as in
     /// sentry issues --since 24h --limit 25. At 25, a shorter window narrows

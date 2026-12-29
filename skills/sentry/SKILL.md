@@ -7,6 +7,7 @@ Start with `sentry issues --since 24h` (one GET). Errors rank by people affected
 Ties show most events first among fetched errors. A busier tie may be missing.
 Use `--new` for errors first seen in that window. “first in window” dates the
 first event in the period. “lifetime first” dates the issue when available.
+List times show whole seconds and keep the original time zone.
 
 Report the window, environment, number shown and total when known. Keep “at least”
 for capped totals. If more are available, repeat with `--limit 25`, keeping

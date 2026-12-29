@@ -24,7 +24,11 @@ fn component() -> PathBuf {
 }
 
 fn settings() -> Value {
-    json!({"apiHost": HOST, "organization":"sample", "projectId":7, "environment":"production"})
+    settings_for(HOST, "sample")
+}
+
+fn settings_for(host: &str, organization: &str) -> Value {
+    json!({"apiHost": host, "organization":organization, "projectId":7, "environment":"production"})
 }
 
 fn propose(args: &[&str]) -> CommandRunOutcome {
@@ -35,6 +39,15 @@ fn propose(args: &[&str]) -> CommandRunOutcome {
 }
 
 fn run(args: &[&str], exchanges: Vec<(&str, Response)>) -> ComponentOutput {
+    run_at(HOST, "sample", args, exchanges)
+}
+
+fn run_at(
+    host: &str,
+    organization: &str,
+    args: &[&str],
+    exchanges: Vec<(&str, Response)>,
+) -> ComponentOutput {
     let CommandRunOutcome::Proposed {
         capability,
         input,
@@ -45,13 +58,14 @@ fn run(args: &[&str], exchanges: Vec<(&str, Response)>) -> ComponentOutput {
         panic!("no proposal for {args:?}")
     };
     let expected = exchanges.len();
+    let root = format!("/api/0/organizations/{organization}/issues/");
     let harness = Harness::<Sentry>::get(component())
-        .settings(settings())
+        .settings(settings_for(host, organization))
         .http_sequence(
-            HOST,
+            host,
             exchanges.into_iter().map(|(suffix, response)| {
                 (
-                    Request::new("GET", format!("{ROOT}{suffix}")).unwrap(),
+                    Request::new("GET", format!("{root}{suffix}")).unwrap(),
                     response,
                 )
             }),
@@ -159,7 +173,7 @@ fn component_matches_read_only_manifest_and_help() {
             }
         } else if args[0] == "issues" {
             let skill = include_str!("../skills/sentry/SKILL.md");
-            let dates = ["first in window", "lifetime first"];
+            let dates = ["first in window", "lifetime first", "whole seconds"];
             let ranking = ["people affected", "most events first"];
             let coverage = ["--limit 25", "--since 1h", "total"];
             for text in dates.into_iter().chain(ranking).chain(coverage) {
@@ -186,9 +200,57 @@ fn list_sends_one_bounded_query_and_reports_extra_rows_and_projects() {
     assert_eq!(
         output,
         format!(
-            "14d | production | new errors | 1 shown\n{RANK}\nMore available. Run sentry issues --since 14d --new --limit 25\nSkipped 1 outside the configured project.\nAPP-1A NoMethodError at Shop::Cart#total | 86 events, 21 people | first in window 2026-03-01T04:05:06Z last 2026-03-02T03:04:05.001Z | {LINK}\n{HIDDEN}\n"
+            "14d | production | new errors | 1 shown\n{RANK}\nMore available. Run sentry issues --since 14d --new --limit 25\nSkipped 1 outside the configured project.\nAPP-1A NoMethodError at Shop::Cart#total | 86 events, 21 people | first in window 2026-03-01T04:05:06Z last 2026-03-02T03:04:05Z | {LINK}\n{HIDDEN}\n"
         )
     );
+}
+
+#[test]
+fn list_keeps_the_full_ruby_method_beside_all_three_dates() {
+    let mut item = issue();
+    item["id"] = json!("1234567890");
+    item["shortId"] = json!("PAYMENTS-ABC");
+    item["culprit"] = json!("Billing::Subscriptions::PaymentProcessor#capture_charge");
+    item["count"] = json!("129");
+    item["userCount"] = json!(12);
+    item["lifetime"]["firstSeen"] = json!("2026-01-01T02:03:04.000000Z");
+    item["firstSeen"] = json!("2026-01-02T12:13:14.123456Z");
+    item["lastSeen"] = json!("2026-01-03T02:03:04.999999Z");
+    let output = success(run_at(
+        "err.test",
+        "example",
+        &["issues"],
+        vec![(LIST, response(json!([item])))],
+    ));
+    let row = output.lines().nth(2).unwrap();
+    assert_eq!(
+        row,
+        "PAYMENTS-ABC NoMethodError at Billing::Subscriptions::PaymentProcessor#capture_charge \
+         | 129 events, 12 people | lifetime first 2026-01-01T02:03:04Z \
+         | first in window 2026-01-02T12:13:14Z last 2026-01-03T02:03:04Z \
+         | https://err.test/organizations/example/issues/1234567890/"
+    );
+    assert!(row.len() <= 278);
+}
+
+#[test]
+fn list_keeps_offsets_and_hides_malformed_dates() {
+    let mut item = issue();
+    item["lifetime"]["firstSeen"] = json!("2026-01-01T02:03:04.PRIVATEZ");
+    item["firstSeen"] = json!("2026-02-30T12:13:14.123456Z");
+    item["lastSeen"] = json!("2026-03-02T03:04:05.999-03:30");
+    let mut window = issue();
+    window.as_object_mut().unwrap().remove("lifetime");
+    window["firstSeen"] = json!("2026-03-01T04:05:06.010+05:30");
+    window["lastSeen"] = json!("2026-03-02T03:04:05.001ZPRIVATE");
+    let mut malformed = issue();
+    malformed["firstSeen"] = json!("2026-03-01.04:05:06Z");
+    let output = list(json!([item, window, malformed]));
+    assert!(
+        output.contains("lifetime first ? | first in window ? last 2026-03-02T03:04:05-03:30 |")
+    );
+    assert!(output.contains("21 people | first in window 2026-03-01T04:05:06+05:30 last ? |"));
+    assert!(output.contains("first in window ? last 2026-03-02T03:04:05Z |"));
 }
 
 #[test]
@@ -651,6 +713,11 @@ fn long_locations_fit_without_losing_the_newest_frame_or_issue_links() {
     assert!(ten.len() < 3000);
     assert_eq!(ten.matches(LINK).count(), 10);
     assert_eq!(ten.matches("Cart#total").count(), 10);
+    for row in ten.lines().skip(2).take(10) {
+        assert!(row.len() <= 278);
+        assert!(row.contains(" at ..."));
+        assert!(row.contains("last 2026-03-02T03:04:05Z |"));
+    }
     let frames: Vec<_> = (1..=58)
         .map(|line| {
             json!({

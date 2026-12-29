@@ -91,7 +91,7 @@ impl Issue {
         }
     }
 
-    fn summary(&self, config: &Config, first_label: &str) -> String {
+    fn summary(&self, config: &Config, dates: &str) -> String {
         let id = self
             .short_id
             .as_deref()
@@ -118,9 +118,7 @@ impl Issue {
             "people"
         };
         let facts = format!(
-            " | {events} {event_label}, {people} {people_label} | {first_label} {} last {} | {}",
-            timestamp(self.first_seen.as_deref()),
-            timestamp(self.last_seen.as_deref()),
+            " | {events} {event_label}, {people} {people_label} | {dates} | {}",
             config.link(self)
         );
         let label = format!("{} {} at ", abbreviate(id, 40), abbreviate(kind, 48));
@@ -140,6 +138,19 @@ fn timestamp(value: Option<&str>) -> &str {
                 && OffsetDateTime::parse(s, &Rfc3339).is_ok()
         })
         .unwrap_or("?")
+}
+
+fn list_timestamp(value: Option<&str>) -> Cow<'_, str> {
+    let text = timestamp(value);
+    let Some((seconds, fraction)) = text.split_once('.') else {
+        return Cow::Borrowed(text);
+    };
+    // The parser also accepts a dot between date and time.
+    if seconds.len() != "YYYY-MM-DDTHH:MM:SS".len() {
+        return Cow::Borrowed("?");
+    }
+    let zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+    Cow::Owned(format!("{seconds}{zone}"))
 }
 
 pub(crate) fn list(
@@ -185,15 +196,19 @@ pub(crate) fn list(
         writeln!(out, "Skipped {dropped} outside the configured project.")?;
     }
     for issue in matching.take(shown) {
-        let date = issue
+        let lifetime = issue
             .lifetime
             .as_ref()
-            .and_then(|l| l.first_seen.as_deref());
-        let first = match date {
-            Some(s) => format!("lifetime first {} | first in window", timestamp(Some(s))),
-            None => "first in window".into(),
-        };
-        writeln!(out, "{}", issue.summary(config, &first))?;
+            .and_then(|l| l.first_seen.as_deref())
+            .map_or_else(String::new, |s| {
+                format!("lifetime first {} | ", list_timestamp(Some(s)))
+            });
+        let dates = format!(
+            "{lifetime}first in window {} last {}",
+            list_timestamp(issue.first_seen.as_deref()),
+            list_timestamp(issue.last_seen.as_deref())
+        );
+        writeln!(out, "{}", issue.summary(config, &dates))?;
     }
     writeln!(out, "{HIDDEN}")?;
     Ok(())
@@ -205,7 +220,12 @@ pub(crate) fn detail(
     issue: &Issue,
     event: Event,
 ) -> Result<(), Error> {
-    let summary = issue.summary(config, "first");
+    let dates = format!(
+        "first {} last {}",
+        timestamp(issue.first_seen.as_deref()),
+        timestamp(issue.last_seen.as_deref())
+    );
+    let summary = issue.summary(config, &dates);
     let status = issue
         .status
         .as_deref()
