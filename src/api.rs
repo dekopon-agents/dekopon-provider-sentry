@@ -33,6 +33,10 @@ pub enum Error {
     Forbidden,
     #[error("Sentry could not find this resource (404). Check the link or use the issue number.")]
     Missing,
+    #[error(
+        "Sentry could not find the configured organization, project or environment (404). Ask the operator to check the settings."
+    )]
+    MissingScope,
     #[error("Sentry rate limit reached (429). Wait {0} before trying again.")]
     RateLimited(String),
     #[error("Sentry returned a server error ({0}). Try again later.")]
@@ -64,11 +68,11 @@ impl Failure for Error {
             Self::Request(_) => Code::new("invalid-request"),
             Self::Login => Code::new("unauthorized"),
             Self::Forbidden => Code::new("forbidden"),
-            Self::Missing => Code::new("not-found"),
-            Self::RateLimited(_) => Code::new("rate-limited"),
+            Self::Missing | Self::MissingScope => Code::new("not-found"),
+            Self::RateLimited(_) => Code::new("rate-limited").exiting(75),
             Self::Server(_) => Code::new("server-error"),
             Self::Status(_) => Code::new("http-error"),
-            Self::Timeout => Code::new("timeout"),
+            Self::Timeout => Code::new("timeout").exiting(124),
             Self::Large => Code::new("response-too-large"),
             Self::Json(_) => Code::new("invalid-json"),
             Self::Data(_) => Code::new("invalid-data"),
@@ -202,7 +206,10 @@ impl<'a> Config<'a> {
             query.push_str("%20firstSeen%3A-");
             query.push_str(&options.since);
         }
-        let response = self.get(http, &query)?;
+        let response = match self.get(http, &query) {
+            Err(Error::Missing) => return Err(Error::MissingScope),
+            result => result?,
+        };
         let more = headers(&response.headers, "link").any(|line| {
             line.split(',').any(|link| {
                 let param = |name| {
@@ -450,7 +457,10 @@ pub(crate) struct EventData {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Entry {
     Exception {
-        data: Exceptions,
+        data: StackValues,
+    },
+    Threads {
+        data: StackValues,
     },
     Stacktrace {
         data: Stack,
@@ -460,12 +470,12 @@ enum Entry {
 }
 
 #[derive(Deserialize)]
-struct Exceptions {
-    values: Vec<Exception>,
+struct StackValues {
+    values: Vec<StackValue>,
 }
 
 #[derive(Deserialize)]
-struct Exception {
+struct StackValue {
     stacktrace: Option<Stack>,
 }
 
@@ -485,17 +495,37 @@ pub(crate) struct Frame {
     pub in_app: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
+enum FrameSource {
+    Event,
+    Threads,
+}
+
 impl EventData {
     pub fn newest_frames(&self) -> impl Iterator<Item = &Frame> + Clone {
+        let frames = self.frames(FrameSource::Event);
+        if frames.clone().next().is_some() {
+            frames
+        } else {
+            self.frames(FrameSource::Threads)
+        }
+    }
+
+    fn frames(&self, source: FrameSource) -> impl Iterator<Item = &Frame> + Clone {
         self.entries
             .iter()
-            .flat_map(|entry| {
-                let (exceptions, stack) = match entry {
-                    Entry::Exception { data } => (data.values.as_slice(), None),
-                    Entry::Stacktrace { data } => (&[][..], Some(data)),
-                    Entry::Other => (&[][..], None),
+            .flat_map(move |entry| {
+                let (values, stack) = match (source, entry) {
+                    (FrameSource::Event, Entry::Exception { data })
+                    | (FrameSource::Threads, Entry::Threads { data }) => {
+                        (data.values.as_slice(), None)
+                    }
+                    (FrameSource::Event, Entry::Stacktrace { data }) => (&[][..], Some(data)),
+                    (FrameSource::Event, Entry::Threads { .. })
+                    | (FrameSource::Threads, Entry::Exception { .. } | Entry::Stacktrace { .. })
+                    | (_, Entry::Other) => (&[][..], None),
                 };
-                exceptions
+                values
                     .iter()
                     .filter_map(|e| e.stacktrace.as_ref())
                     .chain(stack)

@@ -508,29 +508,83 @@ fn named_events_must_confirm_the_environment() {
 
 #[test]
 fn newest_project_frames_or_five_fallback_frames_fit_the_budget() {
-    for in_app in [true, false] {
-        let frames: Vec<_> = (1..=58)
+    for (count, in_app, shown, note) in [
+        (20, true, 15, "5 older frames not shown.\n"),
+        (16, true, 15, "1 older frame not shown.\n"),
+        (15, true, 15, ""),
+        (8, false, 5, "3 older frames not shown.\n"),
+    ] {
+        let frames: Vec<_> = (1..=count)
             .map(|line| {
                 json!({"filename":"app/services/checkout/payments.rb",
-            "inApp":in_app && line != 57,"lineNo":line,"function":"total"})
+                    "inApp":in_app,"lineNo":line,"function":"total"})
             })
             .collect();
-        let output = detail(issue(), event(json!(frames)));
+        let mut data = event(json!(&frames[..count - 1]));
+        data["entries"].as_array_mut().unwrap().push(json!({
+            "type":"stacktrace","data":{"frames":[frames[count-1]]}
+        }));
+        if in_app {
+            data["entries"][1]["data"]["frames"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"inApp":false,"filename":"PRIVATE_library.rb"}));
+        }
+        let output = detail(issue(), data);
         assert!(output.len() < 1500);
-        let lines: Vec<_> = output.lines().filter(|s| s.ends_with(" total")).collect();
-        let expected: Vec<_> = (1..=58)
+        let expected: String = (1..=count)
             .rev()
-            .filter(|i| !in_app || *i != 57)
-            .take(if in_app { 15 } else { 5 })
-            .map(|n| format!("app/services/checkout/payments.rb:{n} total"))
+            .take(shown)
+            .map(|n| format!("app/services/checkout/payments.rb:{n} total\n"))
             .collect();
-        assert_eq!(lines, expected);
+        assert_eq!(output.matches(" total\n").count(), shown);
+        assert!(
+            output.ends_with(&format!("{expected}{note}{HIDDEN}\n")),
+            "{output}"
+        );
         assert_eq!(output.contains("No frames marked in-app"), !in_app);
     }
     let ten = list(json!(vec![issue(); 10]));
     assert!(ten.len() < 3000);
     assert_eq!(ten.matches("APP-1A").count(), 10);
     assert!(!ten.contains("more available"));
+}
+
+#[test]
+fn thread_frames_are_used_only_when_other_stacks_have_no_frames() {
+    let frames: Vec<_> = (1..=16)
+        .map(|line| json!({"inApp":true,"filename":"cart.rb","lineNo":line}))
+        .collect();
+    let mut data = event(json!([]));
+    data["entries"] = json!([
+        {"type":"message","data":{"formatted":"PRIVATE_message"}},
+        {"type":"threads","data":{"values":[
+            {"name":"PRIVATE_thread","stacktrace":{"frames":frames}},
+            {"stacktrace":null},
+            {"stacktrace":{"frames":[{"inApp":false,"filename":"PRIVATE_library.rb"}]}}
+        ]}}
+    ]);
+    let output = detail(issue(), data.clone());
+    assert!(output.contains("cart.rb:16\ncart.rb:15\n"), "{output}");
+    assert!(output.ends_with(&format!("cart.rb:2\n1 older frame not shown.\n{HIDDEN}\n")));
+
+    data["entries"][0] = event(json!([]))["entries"][0].take();
+    assert_eq!(detail(issue(), data.clone()), output);
+    let expected = detail(issue(), event(json!([frame()])));
+    for primary in [
+        event(json!([frame()]))["entries"][0].take(),
+        json!({"type":"stacktrace","data":{"frames":[frame()]}}),
+    ] {
+        data["entries"][0] = primary;
+        assert_eq!(detail(issue(), data.clone()), expected);
+    }
+}
+
+#[test]
+fn empty_stack_has_no_fallback_announcement() {
+    let output = detail(issue(), event(json!([])));
+    assert!(output.ends_with(&format!("This event has no stack frames.\n{HIDDEN}\n")));
+    assert!(!output.contains("Showing"));
 }
 
 #[test]
@@ -549,8 +603,14 @@ fn long_locations_fit_without_losing_the_newest_frame_or_issue_links() {
             })
         })
         .collect();
+    let complete = detail(item.clone(), event(json!(&frames[46..])));
+    assert!(complete.len() < 1500);
+    assert_eq!(complete.matches(" authorize_payment_method\n").count(), 12);
+    assert!(!complete.contains("older frame"));
     let output = detail(item, event(json!(frames)));
     assert!(output.len() < 1500);
+    assert_eq!(output.matches(" authorize_payment_method\n").count(), 11);
+    assert!(output.ends_with(&format!("47 older frames not shown.\n{HIDDEN}\n")));
     assert!(output.contains(
         "app/services/checkout/payments/authorize_payment_service.rb:58 authorize_payment_method"
     ));
@@ -616,59 +676,83 @@ fn failures_are_actionable_and_never_retried_or_rendered_as_empty_results() {
     reset
         .headers
         .push(Header::text("X-Sentry-Rate-Limit-Reset", "1800000000").unwrap());
-    for (reply, expected) in [
+    for (reply, exit, expected) in [
         (
             failure(401),
+            1,
             "Sentry rejected the login (401). Check the broker credential.",
         ),
         (
             failure(403),
+            1,
             "Sentry denied access (403). Check project access and event:read.",
         ),
         (
             failure(404),
+            1,
             "Sentry could not find this resource (404). Check the link or use the issue number.",
         ),
         (
             limited,
+            75,
             "Sentry rate limit reached (429). Wait 37 seconds before trying again.",
         ),
         (
             reset,
+            75,
             "Sentry rate limit reached (429). Wait until 2027-01-15 08:00:00 UTC before trying again.",
         ),
         (
             failure(503),
+            1,
             "Sentry returned a server error (503). Try again later.",
         ),
         (
             failure(408),
+            124,
             "The Sentry request timed out. Try again later.",
         ),
         (
             failure(200),
+            1,
             "Sentry returned invalid JSON. Check the API host.",
         ),
         (
             response(json!({"error":"PRIVATE_failure"})),
+            1,
             "Sentry returned unexpected issue or event data. Check the API host.",
         ),
         (
             failure(400),
+            1,
             "Sentry returned HTTP 400. Check the request and API host.",
         ),
     ] {
-        for result in [
-            run(&["issues"], vec![(LIST, reply.clone())]),
-            run(&["issue", "123"], vec![(ISSUE, reply.clone())]),
-            run(
-                &["issue", &format!("{LINK}events/f0/")],
-                vec![(ISSUE, response(issue())), ("123/events/f0/", reply)],
+        let list_message = if reply.status == 404 {
+            "Sentry could not find the configured organization, project or environment (404). Ask the operator to check the settings."
+        } else {
+            expected
+        };
+        for (result, message) in [
+            (run(&["issues"], vec![(LIST, reply.clone())]), list_message),
+            (
+                run(
+                    &["issue", "APP-42"],
+                    vec![("APP-42/?environment=production", reply.clone())],
+                ),
+                expected,
+            ),
+            (
+                run(
+                    &["issue", &format!("{LINK}events/f0/")],
+                    vec![(ISSUE, response(issue())), ("123/events/f0/", reply)],
+                ),
+                expected,
             ),
         ] {
-            assert_eq!(result.status, 1);
+            assert_eq!(result.status, exit);
             assert!(result.stdout.is_empty());
-            assert_eq!(result.stderr, format!("{expected}\n"));
+            assert_eq!(result.stderr, format!("{message}\n"));
         }
     }
 }
@@ -843,7 +927,7 @@ fn invoke_with_replies(
 #[test]
 fn component_handles_transport_timeout_without_repeating_the_host_message() -> wasmtime::Result<()>
 {
-    let output = invoke_with_replies(&["issues"], vec![(LIST, Reply::Timeout)], Err(1))?;
+    let output = invoke_with_replies(&["issues"], vec![(LIST, Reply::Timeout)], Err(124))?;
     assert!(output.stdout.is_empty());
     assert_eq!(
         output.stderr,
@@ -880,6 +964,7 @@ fn large_nested_event_keeps_project_frames_and_omits_context() -> wasmtime::Resu
     assert!(text.contains("NoMethodError at Shop::Cart#total"));
     assert!(text.contains("app/models/cart.rb:58 total"));
     assert_eq!(text.matches(" total\n").count(), 15);
+    assert!(text.ends_with(&format!("101 older frames not shown.\n{HIDDEN}\n")));
     assert!(text.len() < 1500);
     Ok(())
 }

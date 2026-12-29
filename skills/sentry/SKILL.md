@@ -17,6 +17,7 @@ Start at the newest project frame. Match the end of its path against tracked
 files, since the repository may keep the app in a subfolder.
 If several files match, use the function and neighboring frames to disambiguate.
 If no frame is marked as project code, say that the fallback may be library code.
+An “older frames not shown” line means the stack continues and the issue link has the rest.
 
 When the release identifies a commit, read the matching file at that commit
 with `git show COMMIT:path/to/file`. Otherwise identify the revision you read.

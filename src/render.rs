@@ -266,18 +266,23 @@ fn release_id(value: &str) -> bool {
 }
 
 fn frames(out: &mut Vec<u8>, event: &EventData) -> Result<(), Error> {
+    const LIMIT: usize = 1500 - HIDDEN.len() - 1;
     let newest = event.newest_frames();
     let in_app = newest.clone().any(|frame| frame.in_app == Some(true));
+    let eligible = newest.filter(|frame| !in_app || frame.in_app == Some(true));
+    let total = eligible.clone().count();
+    if total == 0 {
+        writeln!(out, "This event has no stack frames.")?;
+        return Ok(());
+    }
     if !in_app {
         writeln!(
             out,
             "No frames marked in-app. Showing up to five newest frames."
         )?;
     }
-    for frame in newest
-        .filter(|frame| !in_app || frame.in_app == Some(true))
-        .take(if in_app { 15 } else { 5 })
-    {
+    let mut starts = Vec::new();
+    for frame in eligible.take(if in_app { 15 } else { 5 }) {
         let platform = match &frame.platform {
             Value::Null => event.platform.as_deref(),
             explicit => explicit.as_str(),
@@ -294,10 +299,24 @@ fn frames(out: &mut Vec<u8>, event: &EventData) -> Result<(), Error> {
             .filter(|s| function_label(s))
             .map_or_else(String::new, |s| format!(" {}", abbreviate(s, 64)));
         let row = format!("{}{line}{function}\n", abbreviate(file, 128));
-        if out.len() + row.len() + HIDDEN.len() + 1 >= 1500 {
+        if out.len() + row.len() >= LIMIT {
             break;
         }
+        starts.push(out.len());
         out.extend_from_slice(row.as_bytes());
+    }
+    while starts.len() < total {
+        let omitted = total - starts.len();
+        let noun = if omitted == 1 { "frame" } else { "frames" };
+        let note = format!("{omitted} older {noun} not shown.\n");
+        if out.len() + note.len() >= LIMIT
+            && let Some(start) = starts.pop()
+        {
+            out.truncate(start);
+            continue;
+        }
+        out.extend_from_slice(note.as_bytes());
+        break;
     }
     Ok(())
 }
