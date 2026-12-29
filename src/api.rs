@@ -194,7 +194,7 @@ impl<'a> Config<'a> {
         )
     }
 
-    pub fn list(&self, http: &Http, options: &List) -> Result<(Vec<Issue>, bool), Error> {
+    pub fn list(&self, http: &Http, options: &List) -> Result<(Vec<Issue>, Coverage), Error> {
         let mut query = format!(
             "?project={}&{}&statsPeriod={}&sort=user&limit={}&query=is%3Aunresolved%20issue.category%3Aerror",
             self.project,
@@ -221,7 +221,23 @@ impl<'a> Config<'a> {
                 param("rel") == Some("next") && param("results") != Some("false")
             })
         });
-        Ok((decode(&response)?, more))
+        let issues: Vec<Issue> = decode(&response)?;
+        let count = |name| {
+            headers(&response.headers, name)
+                .next()
+                .map(|s| s.trim().parse::<usize>())
+        };
+        let minimum = issues.len() + usize::from(more);
+        let coverage = match count("x-hits") {
+            Some(Ok(n)) if n >= minimum => match count("x-max-hits") {
+                None => Coverage::Exact(n),
+                Some(Ok(cap)) if n < cap => Coverage::Exact(n),
+                Some(_) => Coverage::AtLeast(n),
+            },
+            _ if more => Coverage::More,
+            _ => Coverage::Unknown,
+        };
+        Ok((issues, coverage))
     }
 
     pub fn issue(&self, http: &Http, target: &IssueRef) -> Result<Issue, Error> {
@@ -261,6 +277,13 @@ impl<'a> Config<'a> {
         }
         Ok(Event::Found(event))
     }
+}
+
+pub(crate) enum Coverage {
+    Exact(usize),
+    AtLeast(usize),
+    More,
+    Unknown,
 }
 
 fn headers<'a>(
@@ -421,6 +444,13 @@ pub(crate) struct Issue {
     pub user_count: Option<u64>,
     pub first_seen: Option<String>,
     pub last_seen: Option<String>,
+    pub lifetime: Option<Lifetime>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Lifetime {
+    pub first_seen: Option<String>,
 }
 
 #[derive(Deserialize)]
