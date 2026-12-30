@@ -1196,19 +1196,11 @@ fn missing_locations_and_unsafe_labels_do_not_mask_safe_details() {
 }
 
 #[test]
-fn readme_bearer_covers_the_issue_requests_and_refuses_another_host() {
-    let yaml = |file: &str| -> Value {
-        let source = include_str!("../README.md")
-            .split_once(&format!("```yaml\n# {file}\n"))
-            .unwrap()
-            .1
-            .split_once("\n```")
-            .unwrap()
-            .0;
-        dekopon_core::yaml::from_slice(source.as_bytes()).unwrap()
-    };
-    let broker = yaml("broker.yaml");
-    let map = yaml("secret-map.yaml");
+fn example_bearer_covers_the_issue_requests_and_refuses_another_host() {
+    let yaml =
+        |source: &str| -> Value { dekopon_core::yaml::from_slice(source.as_bytes()).unwrap() };
+    let broker = yaml(include_str!("../examples/triage/broker.yaml"));
+    let map = yaml(include_str!("../examples/triage/secret-map.yaml"));
     let entry = &map["secrets"][0];
     assert_eq!(broker["providerSettings"]["sentry"], settings());
     assert_eq!(
