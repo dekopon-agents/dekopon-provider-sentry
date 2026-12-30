@@ -39,7 +39,7 @@ It ends in `ok`.
 3. **Merge the grants** from [`broker.yaml`](examples/triage/broker.yaml),
    [`secret-map.yaml`](examples/triage/secret-map.yaml) and
    [`policies.cedar`](examples/triage/policies.cedar) into your broker's files for an agent your
-   group already uses.
+   group already uses. Use your own agent, group and gateway names in both YAML and Cedar.
    Keep your socket, gateway UID, attestor namespaces and subject mappings.
    Set the secret map's mode to 0600.
 4. **Name your project.** Replace the hostname and organization slug in both YAML files.
@@ -57,7 +57,8 @@ It ends in `ok`.
    dekopon-brokerd provider sync --provider-set providers.yaml --lock-file providers.lock.yaml --store store
    ```
 
-   Compare the list with Sentry before widening access.
+   If you switched from `providers:` to `providerSet`, restart the broker after sync.
+   Then compare the list with Sentry before widening access.
 
 ## What it leaves open
 
