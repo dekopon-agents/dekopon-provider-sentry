@@ -6,14 +6,8 @@ use dekopon_sentry_provider::Sentry;
 use serde_json::{Value, json};
 
 #[test]
-fn readme_grants_only_the_two_reads_to_the_group_on_one_agent() {
-    let source = include_str!("../README.md")
-        .split_once("```cedar\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
+fn example_grants_only_the_two_reads_to_the_group_on_one_agent() {
+    let source = include_str!("../examples/triage/policies.cedar");
     // Plain Cedar lacks the broker's built-in permit for default credentials.
     let policies: PolicySet = format!(
         r#"{source}

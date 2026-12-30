@@ -1,0 +1,41 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: /run/dekopon/broker.sock
+secretMapPath: secret-map.yaml
+policiesPath: policies.cedar
+strict: true
+providers: [sentry-provider.wasm]
+identities:
+  - uid: 501
+    principal: dekopon-gatewayd
+    attestor:
+      namespaces: ["drn:slack:user:t0123abcd:*"]
+principals:
+  member:
+    subjects: [drn:slack:user:t0123abcd:u0123abcd]
+    groups: [triage]
+  outsider:
+    subjects: [drn:slack:user:t0123abcd:u0456abcd]
+agents:
+  assistant:
+    credentials:
+      sentry: { default: [drn:secret:sentry/app] }
+providerSettings:
+  sentry:
+    apiHost: sample.example.invalid
+    organization: sample
+    projectId: 7
+    environment: production
+capabilities:
+  sentry:
+    constraints:
+      timeoutMs: 10000
+      http:
+        allowedHosts: [sample.example.invalid]
+        allowedMethods: [GET]
+        maxRequestBytes: 16384
+        maxResponseBytes: 4194304
+    capabilities:
+      sentry.issues.list:
+        constraints: { http: { maxRequests: 1 } }
+      sentry.issue.read:
+        constraints: { http: { maxRequests: 2 } }
